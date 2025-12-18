@@ -1,0 +1,675 @@
+// ================== wVED Alarm Home + Menu (same design) ==================
+// ESP32 + ILI9341 + DS3231 + DHT11
+// Navigation: Joystick UP/DOWN/PRESS (only VRX + SW)
+// PRESS on Home -> Menu
+// Menu style matches Home (amber, status bar, cards, bottom hint)
+
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <RTClib.h>
+#include <DHT.h>
+
+// ---------------- DHT11 ----------------
+#define DHTPIN  13
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE);
+
+float roomTemp = 0;
+float roomHumidity = 0;
+unsigned long lastDHTread = 0;
+
+// ---------------- RTC ----------------
+RTC_DS3231 rtc;
+
+// ---------------- TFT pins ----------------
+#define TFT_CS   15
+#define TFT_DC   2
+#define TFT_RST  4
+#define TFT_MOSI 23
+#define TFT_SCLK 18
+#define TFT_MISO 19
+
+Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
+
+// ---------------- Joystick pins ----------------
+#define VRX_PIN 34
+#define SW_PIN  32
+
+// ================== DESIGN CONFIG (same as your Home) ==================
+uint16_t COL_BG;         // фон
+uint16_t COL_TIME;       // HH:MM
+uint16_t COL_SEC;        // секунды/акценты
+uint16_t COL_INFO;       // инфо-текст
+uint16_t COL_ICON_ON;    // активные иконки
+uint16_t COL_ICON_OFF;   // неактивные
+
+uint8_t FONT_TIME_MAIN = 7;   // HH:MM
+uint8_t FONT_TIME_SEC  = 3;   // секунды
+uint8_t FONT_INFO      = 3;   // инфо
+
+int CX, CY;
+
+// ------------ Псевдо-данные (заглушки) -------------
+enum WeatherType { W_SUN, W_CLOUD, W_RAIN, W_FOG, W_THUNDER, W_WINDY, W_SNOW };
+WeatherType currentWeather = W_CLOUD;
+int currentTempC    = 21;
+int currentHumidity = 67;
+int humidityTrend = +1;
+
+bool wifiConnected = true;
+bool alarmEnabled  = true;
+
+// Для обновления только по секунде (в HOME)
+int lastDrawnSecond = -1;
+
+// =====================================================
+//                 ICONS (your originals)
+// =====================================================
+void drawIconSun(int x, int y) {
+  uint16_t c = COL_ICON_ON;
+  tft.fillCircle(x, y, 6, c);
+  for (int i = 0; i < 8; i++) {
+    float a = i * (PI / 4.0f);
+    int x1 = x + cos(a) * 10;
+    int y1 = y + sin(a) * 10;
+    tft.drawPixel(x1, y1, c);
+  }
+}
+void drawIconCloud(int x, int y) {
+  uint16_t c = COL_ICON_ON;
+  tft.fillCircle(x - 6, y,     4, c);
+  tft.fillCircle(x,     y - 2, 5, c);
+  tft.fillCircle(x + 6, y,     4, c);
+  tft.fillRect(x - 9, y, 18, 5, c);
+}
+void drawIconRain(int x, int y) {
+  drawIconCloud(x, y);
+  uint16_t c = COL_ICON_ON;
+  tft.drawPixel(x - 5, y + 8, c);
+  tft.drawPixel(x,     y + 9, c);
+  tft.drawPixel(x + 5, y + 8, c);
+}
+void drawIconFog(int x, int y) {
+  uint16_t c = COL_ICON_ON;
+  tft.drawFastHLine(x - 12, y - 4, 24, c);
+  tft.drawFastHLine(x - 12, y,     24, c);
+  tft.drawFastHLine(x - 12, y + 4, 24, c);
+}
+void drawIconThunder(int x, int y) {
+  uint16_t c = COL_ICON_ON;
+  drawIconCloud(x, y - 2);
+  tft.drawLine(x,   y + 2, x - 3, y + 10, c);
+  tft.drawLine(x-3, y + 10, x + 2, y + 10, c);
+  tft.drawLine(x+2, y + 10, x - 1, y + 17, c);
+}
+void drawIconWindy(int x, int y) {
+  uint16_t c = COL_ICON_ON;
+  tft.drawFastHLine(x - 12, y - 4, 20, c);
+  tft.drawFastHLine(x - 10, y,     22, c);
+  tft.drawFastHLine(x - 8,  y + 4, 18, c);
+}
+void drawIconSnow(int x, int y) {
+  uint16_t c = COL_ICON_ON;
+  tft.drawFastVLine(x,     y - 5, 11, c);
+  tft.drawFastHLine(x - 5, y,     11, c);
+  tft.drawLine(x - 4, y - 4, x + 4, y + 4, c);
+  tft.drawLine(x - 4, y + 4, x + 4, y - 4, c);
+}
+
+void drawIconBell(int cx, int cy, bool on) {
+  if (!on) return;
+  uint16_t c = COL_ICON_ON;
+
+  for (int r = 7; r <= 8; r++) tft.drawCircle(cx, cy - 2, r, c);
+  tft.drawLine(cx - 7, cy + 2,  cx - 11, cy + 9, c);
+  tft.drawLine(cx + 7, cy + 2,  cx + 11, cy + 9, c);
+  tft.drawFastHLine(cx - 11, cy + 9, 22, c);
+  tft.drawFastHLine(cx - 10, cy + 10, 20, c);
+  tft.drawCircle(cx, cy + 14, 3, c);
+  tft.drawLine(cx - 15, cy - 3, cx - 12, cy - 7, c);
+  tft.drawLine(cx + 15, cy - 3, cx + 12, cy - 7, c);
+}
+
+void drawIconWiFi(int cx, int cy, bool on) {
+  uint16_t cOn  = COL_ICON_ON;
+  uint16_t cOff = COL_ICON_OFF;
+  uint16_t c    = on ? cOn : cOff;
+
+  tft.drawFastHLine(cx - 8, cy,     17, c);
+  tft.drawFastHLine(cx - 7, cy + 1, 15, c);
+  tft.drawFastHLine(cx - 6, cy + 3, 13, c);
+  tft.drawFastHLine(cx - 5, cy + 4, 11, c);
+  tft.drawFastHLine(cx - 4, cy + 6, 9, c);
+  tft.drawFastHLine(cx - 3, cy + 7, 7, c);
+  tft.fillCircle(cx, cy + 10, 2, c);
+
+  if (!on) tft.drawLine(cx - 10, cy - 1, cx + 10, cy + 11, cOff);
+}
+
+void drawIconHome(int x, int y, uint16_t c) {
+  tft.drawLine(x - 7, y + 2, x,     y - 6, c);
+  tft.drawLine(x,     y - 6, x + 7, y + 2, c);
+  tft.drawRect(x - 6, y + 2, 12, 9, c);
+  tft.drawRect(x - 2, y + 4, 4, 7, c);
+}
+
+// =====================================================
+//                 ROOM SENSOR READ
+// =====================================================
+void readRoomSensor() {
+  unsigned long now = millis();
+  if (now - lastDHTread < 2000) return;
+  lastDHTread = now;
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    roomHumidity = h;
+    roomTemp = t;
+  }
+}
+
+// =====================================================
+//                 HOME DRAW (your design)
+// =====================================================
+void drawBackground() { tft.fillScreen(COL_BG); }
+
+void drawStatusBar() {
+  tft.fillRect(0, 0, tft.width(), 32, COL_BG);
+
+  // Weather icon left
+  int iconX = 26, iconY = 15;
+  switch (currentWeather) {
+    case W_SUN:     drawIconSun(iconX, iconY);     break;
+    case W_CLOUD:   drawIconCloud(iconX, iconY);   break;
+    case W_RAIN:    drawIconRain(iconX, iconY);    break;
+    case W_FOG:     drawIconFog(iconX, iconY);     break;
+    case W_THUNDER: drawIconThunder(iconX, iconY); break;
+    case W_WINDY:   drawIconWindy(iconX, iconY);   break;
+    case W_SNOW:    drawIconSnow(iconX, iconY);    break;
+  }
+
+  // Outdoor temperature
+  tft.setTextSize(FONT_INFO);
+  tft.setTextColor(COL_INFO);
+
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%d", currentTempC);
+  int tx = iconX + 24;
+  int ty = 6;
+  tft.setCursor(tx, ty);
+  tft.print(buf);
+
+  int xAfterNum = tft.getCursorX();
+  int yBase     = tft.getCursorY();
+  tft.drawCircle(xAfterNum + 4, yBase + 1, 2, COL_INFO);
+  tft.setCursor(xAfterNum + 10, ty);
+  tft.print("C");
+
+  // Room temperature (home icon + number)
+  int afterOutdoor = tft.getCursorX();
+  int homeCx = afterOutdoor + 16;
+  int homeCy = iconY;
+  drawIconHome(homeCx, homeCy, COL_INFO);
+
+  char roomBuf[8];
+  snprintf(roomBuf, sizeof(roomBuf), "%.0f", roomTemp);
+  int roomTx = homeCx + 10;
+  int roomTy = ty;
+  tft.setCursor(roomTx, roomTy);
+  tft.print(roomBuf);
+
+  int xAfterRoom = tft.getCursorX();
+  int yRoomBase  = tft.getCursorY();
+  tft.drawCircle(xAfterRoom + 4, yRoomBase + 1, 2, COL_INFO);
+  tft.setCursor(xAfterRoom + 10, roomTy);
+  tft.print("C");
+
+  // Right icons
+  int rightX = tft.width() - 24;
+  drawIconWiFi(rightX, 6, wifiConnected);
+  drawIconBell(rightX - 26, 14, alarmEnabled);
+}
+
+void drawTime(const DateTime &now) {
+  int timeAreaY = 48;
+  int timeAreaH = 96;
+  tft.fillRect(0, timeAreaY, tft.width(), timeAreaH, COL_BG);
+
+  int hh = now.hour(), mm = now.minute(), ss = now.second();
+
+  char buf[9];
+  snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
+
+  tft.setTextColor(COL_TIME);
+  tft.setTextSize(FONT_TIME_MAIN);
+
+  int16_t x1, y1; uint16_t w, h;
+  tft.getTextBounds(buf, 0, 0, &x1, &y1, &w, &h);
+
+  // shrink if needed
+  uint8_t tmpSize = FONT_TIME_MAIN;
+  while (w > tft.width() - 20 && tmpSize > 3) {
+    tmpSize--;
+    tft.setTextSize(tmpSize);
+    tft.getTextBounds(buf, 0, 0, &x1, &y1, &w, &h);
+  }
+
+  int xStart = (tft.width() - w) / 2;
+  int yStart = timeAreaY + (timeAreaH - h) / 2;
+  tft.setCursor(xStart, yStart);
+  tft.print(buf);
+
+  // seconds
+  char sbuf[4];
+  snprintf(sbuf, sizeof(sbuf), "%02d", ss);
+  tft.setTextColor(COL_SEC);
+  tft.setTextSize(FONT_TIME_SEC);
+
+  int secX = xStart + w + 8;
+  int secY = yStart + (h / 2) - 10;
+  tft.setCursor(secX, secY);
+  tft.print(sbuf);
+}
+
+void drawHumidity() {
+  int areaY = 150;
+  int areaH = 26;
+  tft.fillRect(0, areaY, tft.width(), areaH, COL_BG);
+
+  tft.setTextSize(FONT_INFO);
+  tft.setTextColor(COL_INFO);
+
+  char text[16];
+  snprintf(text, sizeof(text), "H: %d%%", currentHumidity);
+
+  int16_t x1, y1; uint16_t w, h;
+  tft.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+
+  int x = (tft.width() - w) / 2;
+  int y = areaY + (areaH - h) / 2;
+
+  tft.setCursor(x, y);
+  tft.print(text);
+
+  // big trend arrow
+  int baseX = x + w + 10;
+  int baseY = y + h / 2;
+  uint16_t c = COL_SEC;
+
+  if (humidityTrend > 0) {
+    tft.drawLine(baseX, baseY + 6, baseX, baseY - 6, c);
+    tft.drawLine(baseX, baseY - 6, baseX - 4, baseY - 2, c);
+    tft.drawLine(baseX, baseY - 6, baseX + 4, baseY - 2, c);
+  } else if (humidityTrend < 0) {
+    tft.drawLine(baseX, baseY - 6, baseX, baseY + 6, c);
+    tft.drawLine(baseX, baseY + 6, baseX - 4, baseY + 2, c);
+    tft.drawLine(baseX, baseY + 6, baseX + 4, baseY + 2, c);
+  } else {
+    tft.drawFastHLine(baseX - 5, baseY, 10, c);
+  }
+}
+
+void drawMenuBarHome() {
+  int barH = 28;
+  int y = tft.height() - barH;
+
+  tft.fillRect(0, y, tft.width(), barH, COL_BG);
+
+  int bw = 105;
+  int bh = 30;
+  int bx = (tft.width() - bw) / 2;
+  int by = y + (barH - bh) / 2 - 12;
+
+  tft.drawRoundRect(bx,     by,     bw,     bh,     4, COL_INFO);
+  tft.drawRoundRect(bx - 1, by - 1, bw + 2, bh + 2, 5, COL_INFO);
+  tft.drawRoundRect(bx - 2, by - 2, bw + 4, bh + 4, 6, COL_INFO);
+
+  tft.setTextSize(FONT_INFO);
+  tft.setTextColor(COL_INFO);
+  int16_t x1, y1; uint16_t w, h;
+  tft.getTextBounds("MENU", 0, 0, &x1, &y1, &w, &h);
+
+  int tx = bx + (bw - w) / 2;
+  int ty = by + (bh - h) / 2;
+  tft.setCursor(tx, ty);
+  tft.print("MENU");
+}
+
+void drawFullScreenHome(const DateTime &now) {
+  drawBackground();
+  drawStatusBar();
+  drawTime(now);
+  drawHumidity();
+  drawMenuBarHome();
+}
+
+// =====================================================
+//                 MENU (same design style)
+// =====================================================
+static const int STATUS_H = 32;
+static const int BOTTOM_H = 28;
+
+void drawBottomHintBar(const char* text) {
+  int y = tft.height() - BOTTOM_H;
+  tft.fillRect(0, y, tft.width(), BOTTOM_H, COL_BG);
+
+  int bw = 190;
+  int bh = 30;
+  int bx = (tft.width() - bw) / 2;
+  int by = y + (BOTTOM_H - bh) / 2 - 12;
+
+  tft.drawRoundRect(bx,     by,     bw,     bh,     4, COL_INFO);
+  tft.drawRoundRect(bx - 1, by - 1, bw + 2, bh + 2, 5, COL_INFO);
+  tft.drawRoundRect(bx - 2, by - 2, bw + 4, bh + 4, 6, COL_INFO);
+
+  tft.setTextSize(2);
+  tft.setTextColor(COL_INFO);
+
+  int16_t x1, y1; uint16_t w, h;
+  tft.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+  int tx = bx + (bw - w) / 2;
+  int ty = by + (bh - h) / 2 + 2;
+
+  tft.setCursor(tx, ty);
+  tft.print(text);
+}
+
+void drawStatusBarMenuTitle(const char* title) {
+  tft.fillRect(0, 0, tft.width(), STATUS_H, COL_BG);
+
+  tft.setTextSize(3);
+  tft.setTextColor(COL_INFO);
+  tft.setCursor(10, 6);
+  tft.print(title);
+
+  int rightX = tft.width() - 24;
+  drawIconWiFi(rightX, 6, wifiConnected);
+  drawIconBell(rightX - 26, 14, alarmEnabled);
+}
+
+void drawMenuRowCard(int y, const char* label, bool selected) {
+  int x = 12;
+  int w = tft.width() - 24;
+  int h = 26;
+
+  tft.fillRect(0, y, tft.width(), h, COL_BG);
+
+  if (selected) {
+    tft.fillRoundRect(x, y + 2, w, h - 4, 6, COL_INFO);
+    tft.drawRoundRect(x, y + 2, w, h - 4, 6, COL_INFO);
+    tft.setTextColor(COL_BG);
+  } else {
+    tft.drawRoundRect(x, y + 2, w, h - 4, 6, COL_INFO);
+    tft.setTextColor(COL_INFO);
+  }
+
+  tft.setTextSize(2);
+  tft.setCursor(x + 10, y + 6);
+  tft.print(label);
+}
+
+// =====================================================
+//                 SIMPLE MENU STATE MACHINE
+// =====================================================
+
+// Screens
+static const uint8_t SCR_HOME = 0;
+static const uint8_t SCR_MENU_MAIN = 1;
+static const uint8_t SCR_MENU_ALARM = 2;
+static const uint8_t SCR_MENU_RADIO = 3;
+static const uint8_t SCR_MENU_MUSIC = 4;
+static const uint8_t SCR_MENU_WIFI  = 5;
+static const uint8_t SCR_MENU_ABOUT = 6;
+
+uint8_t screen = SCR_HOME;
+
+// Menu data
+const char* MAIN_ITEMS[] = { "<- Back", "Budilnik", "Radio", "Music", "Wi-Fi", "About" };
+const int MAIN_COUNT = 6;
+
+int menuCursor = 0;
+int menuScroll = 0;
+
+// Generic "detail" screens
+const char* DETAIL_BACK_ONLY[] = { "<- Back" };
+
+// draw main menu
+void drawMainMenu() {
+  tft.fillScreen(COL_BG);
+  drawStatusBarMenuTitle("MENU");
+
+  int listY = STATUS_H + 10;
+  int rowH = 30;
+  int maxVisible = (tft.height() - STATUS_H - BOTTOM_H - 20) / rowH;
+
+  for (int i = 0; i < maxVisible; i++) {
+    int idx = menuScroll + i;
+    if (idx >= MAIN_COUNT) break;
+    int y = listY + i * rowH;
+    drawMenuRowCard(y, MAIN_ITEMS[idx], idx == menuCursor);
+  }
+
+  drawBottomHintBar("UP/DOWN  PRESS");
+}
+
+void drawDetailScreen(const char* title, const char* line1, const char* line2) {
+  tft.fillScreen(COL_BG);
+  drawStatusBarMenuTitle(title);
+
+  // content area
+  tft.setTextColor(COL_INFO);
+  tft.setTextSize(2);
+  tft.setCursor(14, 70);
+  tft.print(line1);
+
+  tft.setTextSize(2);
+  tft.setCursor(14, 100);
+  tft.print(line2);
+
+  // back row card (looks consistent)
+  drawMenuRowCard(STATUS_H + 10, "<- Back", (menuCursor == 0));
+
+  drawBottomHintBar("PRESS = BACK");
+}
+
+// =====================================================
+//                 JOYSTICK NAV (UP/DOWN/PRESS)
+// =====================================================
+static int centerX = 2734;
+static float filtX = 2734.0f;
+
+static const int TH_UP = 500;
+static const int TH_DOWN = 3600;
+static const int CENTER_HYST = 300;
+
+static bool lastBtn = HIGH;
+static uint32_t lastBtnMs = 0;
+static const uint32_t BTN_DEBOUNCE_MS = 60;
+
+static uint32_t lastMoveMs = 0;
+static bool holdActive = false;
+static uint32_t holdStartMs = 0;
+static const uint32_t HOLD_DELAY_MS = 350;
+static const uint32_t HOLD_REPEAT_MS = 130;
+
+static const uint8_t NAV_NONE=0, NAV_UP=1, NAV_DOWN=2, NAV_PRESS=3;
+
+uint8_t readNavEvent() {
+  int raw = analogRead(VRX_PIN);
+  const float a = 0.25f;
+  filtX = filtX + a * (raw - filtX);
+
+  static int lastDir = 0; // 0 center, -1 up, +1 down
+  int dir = 0;
+
+  if (filtX < TH_UP) dir = -1;
+  else if (filtX > TH_DOWN) dir = +1;
+  else {
+    if (abs((int)filtX - centerX) < CENTER_HYST) dir = 0;
+    else dir = lastDir;
+  }
+
+  uint32_t now = millis();
+
+  bool btn = digitalRead(SW_PIN);
+  if (btn != lastBtn && (now - lastBtnMs) > BTN_DEBOUNCE_MS) {
+    lastBtnMs = now;
+    lastBtn = btn;
+    if (btn == LOW) return NAV_PRESS;
+  }
+
+  if (lastDir == 0 && dir != 0) {
+    holdActive = true;
+    holdStartMs = now;
+    lastMoveMs = now;
+    lastDir = dir;
+    return (dir == -1) ? NAV_UP : NAV_DOWN;
+  }
+
+  if (holdActive && dir != 0) {
+    if (now - holdStartMs > HOLD_DELAY_MS && now - lastMoveMs > HOLD_REPEAT_MS) {
+      lastMoveMs = now;
+      lastDir = dir;
+      return (dir == -1) ? NAV_UP : NAV_DOWN;
+    }
+  }
+
+  if (dir == 0) {
+    holdActive = false;
+    lastDir = 0;
+  } else {
+    lastDir = dir;
+  }
+
+  return NAV_NONE;
+}
+
+// =====================================================
+//                 SETUP / LOOP
+// =====================================================
+void setup() {
+  Serial.begin(115200);
+
+  SPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI);
+  tft.begin();
+  tft.setRotation(1);
+
+  CX = tft.width() / 2;
+  CY = tft.height() / 2;
+
+  COL_BG       = tft.color565(0, 0, 0);
+  COL_TIME     = tft.color565(255, 210, 100);
+  COL_SEC      = tft.color565(255, 210, 100);
+  COL_INFO     = tft.color565(255, 210, 100);
+  COL_ICON_ON  = COL_INFO;
+  COL_ICON_OFF = tft.color565(90, 90, 80);
+
+  pinMode(SW_PIN, INPUT_PULLUP);
+
+  // Calibrate joystick center X
+  tft.fillScreen(COL_BG);
+  tft.setTextColor(COL_INFO);
+  tft.setTextSize(2);
+  tft.setCursor(10, 10);
+  tft.print("Calibrating...");
+  tft.setTextSize(1);
+  tft.setCursor(10, 34);
+  tft.print("Dont touch joystick");
+
+  long sum = 0;
+  for (int i = 0; i < 80; i++) { sum += analogRead(VRX_PIN); delay(5); }
+  centerX = sum / 80;
+  filtX = centerX;
+
+  if (!rtc.begin()) Serial.println("RTC not found!");
+  dht.begin();
+
+  DateTime now = rtc.now();
+  readRoomSensor();
+  drawFullScreenHome(now);
+  screen = SCR_HOME;
+}
+
+void loop() {
+  // Always read room sensor periodically (safe)
+  readRoomSensor();
+
+  // --- Input ---
+  uint8_t ev = readNavEvent();
+
+  // ================= HOME =================
+  if (screen == SCR_HOME) {
+    DateTime now = rtc.now();
+
+    if (now.second() != lastDrawnSecond) {
+      lastDrawnSecond = now.second();
+      drawStatusBar();
+      drawTime(now);
+      drawHumidity();
+      // menu bar static
+    }
+
+    // PRESS opens menu
+    if (ev == NAV_PRESS) {
+      screen = SCR_MENU_MAIN;
+      menuCursor = 0;
+      menuScroll = 0;
+      drawMainMenu();
+    }
+
+    delay(30);
+    return;
+  }
+
+  // ================= MAIN MENU =================
+  if (screen == SCR_MENU_MAIN) {
+    if (ev == NAV_UP && menuCursor > 0) menuCursor--;
+    if (ev == NAV_DOWN && menuCursor < MAIN_COUNT - 1) menuCursor++;
+
+    // scroll logic (if needed later)
+    int rowH = 30;
+    int maxVisible = (tft.height() - STATUS_H - BOTTOM_H - 20) / rowH;
+    if (menuCursor < menuScroll) menuScroll = menuCursor;
+    if (menuCursor >= menuScroll + maxVisible) menuScroll = menuCursor - maxVisible + 1;
+
+    if (ev == NAV_PRESS) {
+      // Back
+      if (menuCursor == 0) {
+        screen = SCR_HOME;
+        DateTime now = rtc.now();
+        drawFullScreenHome(now);
+        return;
+      }
+      // open sections
+      if (menuCursor == 1) { screen = SCR_MENU_ALARM; menuCursor=0; drawDetailScreen("BUDILNIK", "Alarm setup here", "Time / Days / Snooze / Melody"); return; }
+      if (menuCursor == 2) { screen = SCR_MENU_RADIO; menuCursor=0; drawDetailScreen("RADIO", "HTTP stations list", "Volume will be here"); return; }
+      if (menuCursor == 3) { screen = SCR_MENU_MUSIC; menuCursor=0; drawDetailScreen("MUSIC", "Random from server", "Volume will be here"); return; }
+      if (menuCursor == 4) { screen = SCR_MENU_WIFI;  menuCursor=0; drawDetailScreen("WI-FI", "Auto connect on boot", "SSID / Status / IP"); return; }
+      if (menuCursor == 5) { screen = SCR_MENU_ABOUT; menuCursor=0; drawDetailScreen("ABOUT", "wVED Alarm v0.1", "wVED Dynamics & Computer Systems"); return; }
+    }
+
+    // redraw for menu changes
+    if (ev != NAV_NONE) drawMainMenu();
+    delay(25);
+    return;
+  }
+
+  // ================= DETAIL SCREENS (PRESS -> back) =================
+  if (screen == SCR_MENU_ALARM || screen == SCR_MENU_RADIO || screen == SCR_MENU_MUSIC ||
+      screen == SCR_MENU_WIFI  || screen == SCR_MENU_ABOUT) {
+
+    // only one selectable row "<- Back"
+    if (ev == NAV_PRESS) {
+      screen = SCR_MENU_MAIN;
+      menuCursor = 0;
+      menuScroll = 0;
+      drawMainMenu();
+      return;
+    }
+
+    delay(25);
+    return;
+  }
+}
