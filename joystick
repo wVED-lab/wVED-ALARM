@@ -1,0 +1,418 @@
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include "driver/i2s.h"
+#include <math.h>
+
+// ====== ПИНЫ ДИСПЛЕЯ ======
+#define TFT_CS   15
+#define TFT_DC   2
+#define TFT_RST  4
+#define TFT_MOSI 23
+#define TFT_SCLK 18
+#define TFT_MISO 19
+
+Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
+
+// ====== ПИНЫ ДЖОЙСТИКА ======
+#define JOY_X    34   // VRx (analog)
+#define JOY_Y    35   // VRy (analog)
+#define JOY_SW   32   // кнопка (digital, с pullup)
+
+// ====== I2S ДЛЯ ДИНАМИКА ======
+#define I2S_PORT       I2S_NUM_0
+#define I2S_BCLK_PIN   26   // BCLK
+#define I2S_LRCLK_PIN  27   // LRCLK / WS
+#define I2S_DOUT_PIN   25   // DIN / SD
+const int I2S_SAMPLE_RATE = 16000; // 16 kHz
+
+// ====== ЦВЕТА ======
+uint16_t COL_BG       = ILI9341_BLACK;
+uint16_t COL_IDLE     = 0x528A;         // тусклый
+uint16_t COL_ACTIVE   = 0xFEE0;         // янтарь
+uint16_t COL_FRAME    = ILI9341_WHITE;
+uint16_t COL_NP_RED   = ILI9341_RED;    // цвет Новой Почты
+
+// ====== СОСТОЯНИЯ ДЖОЙСТИКА ======
+enum Dir {
+  DIR_CENTER,
+  DIR_UP,
+  DIR_DOWN,
+  DIR_LEFT,
+  DIR_RIGHT
+};
+
+Dir lastDir    = DIR_CENTER;
+bool lastButton = HIGH;
+
+// Калибровка джойстика
+int joyCenterX = 2048;
+int joyCenterY = 2048;
+const int JOY_DEADZONE = 500;    // зона покоя
+float joyXf;                     // фильтрованные значения
+float joyYf;
+
+// ====== ПРОТОТИПЫ ======
+void setupI2S();
+void playBeep(int freq, int durationMs, float volume);
+void playMoveSound();
+void playPressSound();
+
+void calibrateJoystick();
+
+void drawUI();
+void drawArrows(Dir active);
+void drawCenter(bool pressed);
+Dir  readJoystickDir();
+bool readJoystickButton();
+
+// --------------------------------------------------
+// SETUP
+// --------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+
+  // Дисплей
+  SPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI);
+  tft.begin();
+  tft.setRotation(1);   // горизонталь
+
+  // Джойстик
+  pinMode(JOY_SW, INPUT_PULLUP);
+  calibrateJoystick(); // автоцентр в начале
+
+  // начальные значения фильтра = центр
+  joyXf = joyCenterX;
+  joyYf = joyCenterY;
+
+  // Звук по I2S
+  setupI2S();
+
+  // UI
+  tft.fillScreen(COL_BG);
+  drawUI();
+}
+
+// --------------------------------------------------
+// LOOP
+// --------------------------------------------------
+void loop() {
+  Dir dir = readJoystickDir();
+  bool btn = readJoystickButton();
+
+  // Изменение направления
+  if (dir != lastDir) {
+    drawArrows(dir);
+    if (dir != DIR_CENTER) {
+      playMoveSound();
+    }
+    lastDir = dir;
+  }
+
+  // Нажатие кнопки
+  if (btn == LOW && lastButton == HIGH) {
+    drawCenter(true);
+    playPressSound();
+    delay(120);
+    drawCenter(false);
+  }
+  lastButton = btn;
+
+  delay(25);
+}
+
+// --------------------------------------------------
+// КАЛИБРОВКА ДЖОЙСТИКА
+// --------------------------------------------------
+void calibrateJoystick() {
+  long sumX = 0;
+  long sumY = 0;
+  const int samples = 200;
+
+  for (int i = 0; i < samples; i++) {
+    sumX += analogRead(JOY_X);
+    sumY += analogRead(JOY_Y);
+    delay(2);
+  }
+
+  joyCenterX = sumX / samples;
+  joyCenterY = sumY / samples;
+
+  Serial.print("Joystick center X = ");
+  Serial.print(joyCenterX);
+  Serial.print("  Y = ");
+  Serial.println(joyCenterY);
+}
+
+// --------------------------------------------------
+// РИСОВАНИЕ UI
+// --------------------------------------------------
+void drawUI() {
+  tft.fillScreen(COL_BG);
+
+  // Рамка
+  tft.drawRect(2, 2, tft.width()-4, tft.height()-4, COL_FRAME);
+
+  // Стрелки
+  drawArrows(DIR_CENTER);
+
+  // Логотип Новой Почты в центре
+  drawCenter(false);
+}
+
+void drawArrows(Dir active) {
+  int cx = tft.width()  / 2;
+  int cy = tft.height() / 2;
+
+  int len  = 40;   // расстояние от центра
+  int size = 14;   // размер стрелки
+
+  uint16_t cUp    = (active == DIR_UP)    ? COL_ACTIVE : COL_IDLE;
+  uint16_t cDown  = (active == DIR_DOWN)  ? COL_ACTIVE : COL_IDLE;
+  uint16_t cLeft  = (active == DIR_LEFT)  ? COL_ACTIVE : COL_IDLE;
+  uint16_t cRight = (active == DIR_RIGHT) ? COL_ACTIVE : COL_IDLE;
+
+  // чистим зоны
+  tft.fillRect(cx - size, cy - len - size - 2, 2*size, 2*size+4, COL_BG);
+  tft.fillRect(cx - size, cy + len - size - 2, 2*size, 2*size+4, COL_BG);
+  tft.fillRect(cx - len - size - 2, cy - size, 2*size+4, 2*size, COL_BG);
+  tft.fillRect(cx + len - size - 2, cy - size, 2*size+4, 2*size, COL_BG);
+
+  // up
+  int ux = cx;
+  int uy = cy - len;
+  tft.fillTriangle(
+    ux,        uy - size,
+    ux - size, uy + size,
+    ux + size, uy + size,
+    cUp
+  );
+
+  // down
+  int dx = cx;
+  int dy = cy + len;
+  tft.fillTriangle(
+    dx,        dy + size,
+    dx - size, dy - size,
+    dx + size, dy - size,
+    cDown
+  );
+
+  // left
+  int lx = cx - len;
+  int ly = cy;
+  tft.fillTriangle(
+    lx - size, ly,
+    lx + size, ly - size,
+    lx + size, ly + size,
+    cLeft
+  );
+
+  // right
+  int rx = cx + len;
+  int ry = cy;
+  tft.fillTriangle(
+    rx + size, ry,
+    rx - size, ry - size,
+    rx - size, ry + size,
+    cRight
+  );
+}
+
+// НОРМАЛЬНЫЙ ЛОГОТИП НОВОЙ ПОЧТЫ В ЦЕНТРЕ
+void drawCenter(bool pressed) {
+  int cx = tft.width()  / 2;
+  int cy = tft.height() / 2;
+
+  int size = 32;       // половина «ромба»
+  int pad  = 10;       // расстояние от центра до начала стрелок
+
+  // очищаем область
+  int box = size + pad + 6;
+  tft.fillRect(cx - box, cy - box, 2*box, 2*box, COL_BG);
+
+  uint16_t color = pressed ? COL_ACTIVE : COL_NP_RED;
+
+  // вверх
+  tft.fillTriangle(
+    cx,          cy - pad - size,
+    cx - size,   cy - pad,
+    cx + size,   cy - pad,
+    color
+  );
+
+  // вниз
+  tft.fillTriangle(
+    cx,          cy + pad + size,
+    cx - size,   cy + pad,
+    cx + size,   cy + pad,
+    color
+  );
+
+  // влево
+  tft.fillTriangle(
+    cx - pad - size, cy,
+    cx - pad,        cy - size,
+    cx - pad,        cy + size,
+    color
+  );
+
+  // вправо
+  tft.fillTriangle(
+    cx + pad + size, cy,
+    cx + pad,        cy - size,
+    cx + pad,        cy + size,
+    color
+  );
+
+  // «дырка» в центре
+  int sq = pad - 4;
+  if (sq < 4) sq = 4;
+  tft.fillRect(cx - sq, cy - sq, 2*sq, 2*sq, COL_BG);
+  tft.drawRect(cx - sq, cy - sq, 2*sq, 2*sq, COL_NP_RED);
+}
+
+// --------------------------------------------------
+// ЧТЕНИЕ ДЖОЙСТИКА С СГЛАЖИВАНИЕМ + ГИСТЕРЕЗИСОМ
+// --------------------------------------------------
+Dir readJoystickDir() {
+  static Dir stableDir = DIR_CENTER;
+  static uint8_t changeCounter = 0;
+
+  // читаем сырые значения
+  int rawX = analogRead(JOY_X);
+  int rawY = analogRead(JOY_Y);
+
+  // экспоненциальный фильтр – мягкое движение
+  const float alpha = 0.30f; // чем меньше, тем плавнее
+  joyXf += alpha * (rawX - joyXf);
+  joyYf += alpha * (rawY - joyYf);
+
+  int dx = (int)(joyXf - joyCenterX);
+  int dy = (int)(joyYf - joyCenterY);
+
+  // мёртвая зона
+  if (abs(dx) < JOY_DEADZONE && abs(dy) < JOY_DEADZONE) {
+    stableDir = DIR_CENTER;
+    changeCounter = 0;
+    return DIR_CENTER;
+  }
+
+  // определяем «кандидата» по сектору
+  Dir cand = DIR_CENTER;
+
+  // если вертикаль явно сильнее горизонта
+  if (abs(dy) > abs(dx) * 1.2f) {
+    if (dy < -JOY_DEADZONE) cand = DIR_UP;
+    else if (dy > JOY_DEADZONE) cand = DIR_DOWN;
+  }
+  // если горизонталь явно сильнее вертикали
+  else if (abs(dx) > abs(dy) * 1.2f) {
+    if (dx < -JOY_DEADZONE) cand = DIR_LEFT;
+    else if (dx > JOY_DEADZONE) cand = DIR_RIGHT;
+  }
+  // если почти диагональ – остаёмся в старом направлении,
+  // чтобы не прыгать между соседями
+  else {
+    cand = stableDir;
+  }
+
+  // гистерезис: направление меняем только если несколько
+  // подряд чтений показывают одно и то же
+  if (cand != stableDir) {
+    if (cand == DIR_CENTER) {
+      stableDir = DIR_CENTER;
+      changeCounter = 0;
+    } else {
+      changeCounter++;
+      if (changeCounter >= 3) { // 3 цикла подряд — ок, меняем
+        stableDir = cand;
+        changeCounter = 0;
+      }
+    }
+  } else {
+    changeCounter = 0;
+  }
+
+  return stableDir;
+}
+
+bool readJoystickButton() {
+  return digitalRead(JOY_SW);   // LOW = нажато
+}
+
+// --------------------------------------------------
+// НАСТРОЙКА I2S
+// --------------------------------------------------
+void setupI2S() {
+  i2s_config_t i2s_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+    .sample_rate = I2S_SAMPLE_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+    .communication_format = I2S_COMM_FORMAT_I2S,
+    .intr_alloc_flags = 0,
+    .dma_buf_count = 8,
+    .dma_buf_len = 128,
+    .use_apll = false,
+    .tx_desc_auto_clear = true,
+    .fixed_mclk = 0
+  };
+
+  i2s_pin_config_t pin_config = {
+    .bck_io_num = I2S_BCLK_PIN,
+    .ws_io_num = I2S_LRCLK_PIN,
+    .data_out_num = I2S_DOUT_PIN,
+    .data_in_num = I2S_PIN_NO_CHANGE
+  };
+
+  i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL);
+  i2s_set_pin(I2S_PORT, &pin_config);
+  i2s_zero_dma_buffer(I2S_PORT);
+}
+
+// мягкий синусовый бип
+void playBeep(int freq, int durationMs, float volume) {
+  if (volume < 0.0f) volume = 0.0f;
+  if (volume > 1.0f) volume = 1.0f;
+
+  int totalSamples = (I2S_SAMPLE_RATE * durationMs) / 1000;
+  const int chunk = 256;
+  int16_t buffer[chunk * 2]; // стерео (L+R)
+
+  double omega = 2.0 * M_PI * freq / I2S_SAMPLE_RATE;
+  int samplesGenerated = 0;
+
+  while (samplesGenerated < totalSamples) {
+    int n = min(chunk, totalSamples - samplesGenerated);
+    for (int i = 0; i < n; i++) {
+      int sampleIndex = samplesGenerated + i;
+
+      // простая «огибающая» громкости, чтобы не щёлкало
+      float t = (float)sampleIndex / totalSamples;
+      float env = sinf(t * M_PI); // плавный подъём/спад
+
+      float s = sinf(omega * sampleIndex) * env;
+      int16_t val = (int16_t)(s * volume * 32767);
+
+      buffer[2*i]     = val; // L
+      buffer[2*i + 1] = val; // R
+    }
+    size_t bytesWritten;
+    i2s_write(I2S_PORT, buffer, n * 2 * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
+    samplesGenerated += n;
+  }
+}
+
+// «софт» движение – мягкий маленький дув-тама
+void playMoveSound() {
+  playBeep(900, 25, 0.35f);
+  playBeep(1200, 30, 0.35f);
+}
+
+// «фирменное» нажатие – три мягких ноты
+void playPressSound() {
+  playBeep(600, 40, 0.40f);
+  playBeep(900, 55, 0.45f);
+  playBeep(1200, 50, 0.45f);
+}
